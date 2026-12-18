@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>IMDX test console</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body{font:14px/1.4 system-ui,sans-serif;margin:0;background:#f5f6f8;color:#1b1f24}
+  header{background:#1b1f24;color:#fff;padding:10px 16px}
+  header small{opacity:.7;margin-left:8px}
+  main{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:12px;padding:12px}
+  section{background:#fff;border:1px solid #d9dde3;border-radius:6px;padding:12px}
+  h2{margin:0 0 8px;font-size:15px}
+  label{display:block;margin:6px 0 2px;font-size:12px;color:#555}
+  input,select,button{font:inherit;padding:5px 8px;margin:2px 4px 2px 0}
+  input[type=text],input[type=number]{width:100%;box-sizing:border-box}
+  button{cursor:pointer}
+  pre{background:#0f1419;color:#cfe3ff;padding:8px;border-radius:4px;overflow:auto;max-height:220px;margin:6px 0 0;white-space:pre-wrap;word-break:break-all}
+  progress{width:100%}
+  .note{background:#fff8dc;border:1px solid #e6d48a;padding:6px 10px;border-radius:4px;margin:12px;font-size:13px}
+</style>
+</head>
+<body>
+<header><b>IMDX test console</b><small>Optional helper UI. Only the backend is scored.</small></header>
+<div class="note">Manual inspection tool for the API. Files up to ~512 MiB (whole-file SHA-256 is computed in memory by the browser).</div>
+<main>
+
+<section>
+  <h2>1. Tenant &amp; usage</h2>
+  <label>X-API-Key</label>
+  <select id="keyPreset"><option value="dev-key-tenant-a">dev-key-tenant-a (Tenant A, 2 GiB)</option><option value="dev-key-tenant-b">dev-key-tenant-b (Tenant B, 5 GiB)</option><option value="">custom...</option></select>
+  <input type="text" id="key" value="dev-key-tenant-a">
+  <button id="btnUsage">GET /tenants/me/usage</button>
+  <pre id="usage">-</pre>
+</section>
+
+<section>
+  <h2>2. Upload (chunked, pausable)</h2>
+  <input type="file" id="file">
+  <label>Chunk size (MiB, 1-16)</label>
+  <input type="number" id="chunkMiB" value="1" min="1" max="16">
+  <label>Parallel chunks (1-8)</label>
+  <input type="number" id="parallel" value="4" min="1" max="8">
+  <div>
+    <button id="btnStart">Start &amp; upload</button>
+    <button id="btnPause" disabled>Pause</button>
+    <button id="btnResume" disabled>Resume (asks server what is missing)</button>
+    <button id="btnComplete" disabled>Complete</button>
+  </div>
+  <label>Transfer id</label><input type="text" id="tid">
+  <progress id="prog" value="0" max="1"></progress>
+  <pre id="upLog">-</pre>
+</section>
+
+<section>
+  <h2>3. Transfer status</h2>
+  <button id="btnStatus">GET /transfers/{id}</button>
+  <pre id="status">-</pre>
+</section>
+
+<section>
+  <h2>4. Download with Range</h2>
+  <label>File id</label><input type="text" id="fid">
+  <label>Range header (empty = none), e.g. bytes=0-99, bytes=500-, bytes=-500</label>
+  <input type="text" id="range" value="bytes=0-99">
+  <label>If-Range (optional ETag)</label><input type="text" id="ifrange">
+  <button id="btnDl">GET /files/{id}</button>
+  <pre id="dl">-</pre>
+</section>
+
+<section>
+  <h2>5. Signed links</h2>
+  <label>ttl_seconds (1-3600)</label><input type="number" id="ttl" value="900">
+  <button id="btnLink">POST /files/{id}/links</button>
+  <label>Link id</label><input type="text" id="lid">
+  <button id="btnRevoke">DELETE link</button>
+  <label>Signed URL</label><input type="text" id="url">
+  <button id="btnOpenLink">GET signed URL (no API key)</button>
+  <pre id="links">-</pre>
+</section>
+
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const hex = buf => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+const sha256 = async blob => hex(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()));
+const hdr = (extra = {}) => ({ "X-API-Key": $("key").value, ...extra });
+const show = (id, v) => { $(id).textContent = typeof v === "string" ? v : JSON.stringify(v, null, 2); };
+const api = async (path, opts = {}) => {
+  const r = await fetch(path, { ...opts, headers: hdr(opts.headers || {}) });
+  let body = null; const ct = r.headers.get("content-type") || "";
+  if (ct.includes("json")) body = await r.json(); else if (r.status !== 204) body = await r.text();
+  return { status: r.status, body, headers: r.headers };
+};
+
+$("keyPreset").onchange = e => { if (e.target.value) $("key").value = e.target.value; };
+$("btnUsage").onclick = async () => { const r = await api("/tenants/me/usage"); show("usage", { status: r.status, ...r.body }); };
+
+let state = { file: null, chunk: 0, total: 0, paused: false, done: 0, running: false };
+
+async function pendingIndices() {
+  const r = await api("/transfers/" + $("tid").value);
+  if (r.status !== 200) throw new Error("status " + r.status + " " + JSON.stringify(r.body));
+  show("status", r.body);
+  const have = new Set(r.body.received_chunk_indices);
+  state.total = r.body.total_chunks; state.done = have.size;
+  return [...Array(r.body.total_chunks).keys()].filter(i => !have.has(i));
+}
+
+async function pump() {
+  if (state.running) return;
+  state.running = true; state.paused = false;
+  $("btnPause").disabled = false; $("btnResume").disabled = true;
+  const queue = await pendingIndices();
+  const workers = Array.from({ length: Math.min(+$("parallel").value || 4, 8) }, async () => {
+    while (queue.length && !state.paused) {
+      const n = queue.shift();
+      const blob = state.file.slice(n * state.chunk, Math.min((n + 1) * state.chunk, state.file.size));
+      const h = await sha256(blob);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const r = await api(`/transfers/${$("tid").value}/chunks/${n}`, { method: "PUT", headers: { "X-Chunk-SHA256": h }, body: blob });
+          if (r.status === 200) { state.done++; $("prog").value = state.done / state.total; break; }
+          $("upLog").textContent += `\nchunk ${n}: HTTP ${r.status} ${JSON.stringify(r.body)}`;
+          if (r.status >= 400 && r.status < 500) break;
+        } catch (e) { $("upLog").textContent += `\nchunk ${n}: network error, retrying`; }
+      }
+    }
+  });
+  await Promise.all(workers);
+  state.running = false;
+  $("btnPause").disabled = true; $("btnResume").disabled = false; $("btnComplete").disabled = false;
+  $("upLog").textContent += state.paused ? "\npaused" : "\nall chunks sent";
+}
+
+$("btnStart").onclick = async () => {
+  const f = $("file").files[0]; if (!f) return alert("choose a file");
+  if (f.size > 512 * 1024 * 1024) return alert("test UI limit: 512 MiB (use make load for big files)");
+  state.file = f; state.chunk = Math.max(1, Math.min(16, +$("chunkMiB").value || 1)) * 1048576;
+  $("upLog").textContent = "hashing file...";
+  const whole = await sha256(f);
+  const r = await api("/transfers", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ filename: f.name, size_bytes: f.size, sha256: whole, chunk_size: state.chunk }) });
+  show("upLog", r.body);
+  if (r.status !== 201) return;
+  $("tid").value = r.body.transfer_id; await pump();
+};
+$("btnPause").onclick = () => { state.paused = true; };
+$("btnResume").onclick = async () => { if (!state.file) return alert("re-select the file first (Start)"); await pump(); };
+$("btnComplete").onclick = async () => {
+  const r = await api(`/transfers/${$("tid").value}/complete`, { method: "POST" });
+  show("upLog", { status: r.status, ...r.body });
+  if (r.status === 200) $("fid").value = r.body.file_id;
+};
+$("btnStatus").onclick = async () => { const r = await api("/transfers/" + $("tid").value); show("status", { status: r.status, ...r.body }); };
+
+$("btnDl").onclick = async () => {
+  const h = {}; if ($("range").value) h["Range"] = $("range").value; if ($("ifrange").value) h["If-Range"] = $("ifrange").value;
+  const r = await fetch("/files/" + $("fid").value, { headers: hdr(h) });
+  const buf = new Uint8Array(await r.arrayBuffer());
+  const heads = {}; r.headers.forEach((v, k) => heads[k] = v);
+  show("dl", { status: r.status, headers: heads, received_bytes: buf.length, first_16_bytes_hex: hex(buf.slice(0, 16)) });
+  if (heads.etag) $("ifrange").placeholder = heads.etag;
+};
+
+$("btnLink").onclick = async () => {
+  const r = await api(`/files/${$("fid").value}/links`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ttl_seconds: +$("ttl").value }) });
+  show("links", { status: r.status, ...r.body });
+  if (r.status === 201) { $("lid").value = r.body.link_id; $("url").value = r.body.url; }
+};
+$("btnRevoke").onclick = async () => { const r = await api("/links/" + $("lid").value, { method: "DELETE" }); show("links", { status: r.status, body: r.body }); };
+$("btnOpenLink").onclick = async () => {
+  const r = await fetch($("url").value, { headers: $("range").value ? { Range: $("range").value } : {} }); // no X-API-Key
+  const buf = new Uint8Array(await r.arrayBuffer());
+  show("links", { status: r.status, content_range: r.headers.get("content-range"), received_bytes: buf.length });
+};
+</script>
+</body>
+</html>

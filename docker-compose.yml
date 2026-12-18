@@ -1,0 +1,55 @@
+# Works from a clean clone with NO .env file: every variable has a dev default.
+# Override by copying .env.example to .env (docker compose reads it automatically).
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: imdx-db
+    environment:
+      POSTGRES_USER: imdx
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-imdx}
+      POSTGRES_DB: imdx
+    ports:
+      - "5432:5432"   # published so `make test` / `make run` on the host can reach it
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U imdx -d imdx"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    container_name: imdx-app
+    depends_on:
+      db:
+        condition: service_healthy
+    mem_limit: 256m        # the brief's hard limit: a 1 GiB file must still work
+    memswap_limit: 256m    # no swap either, so the limit is real
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://imdx:${POSTGRES_PASSWORD:-imdx}@db:5432/imdx
+      STORAGE_ROOT: /data
+      LINK_SIGNING_SECRET: ${LINK_SIGNING_SECRET:-dev-only-link-signing-secret-change-me}
+      TENANT_A_KEY: ${TENANT_A_KEY:-dev-key-tenant-a}
+      TENANT_B_KEY: ${TENANT_B_KEY:-dev-key-tenant-b}
+      TENANT_A_QUOTA_BYTES: ${TENANT_A_QUOTA_BYTES:-2147483648}
+      TENANT_B_QUOTA_BYTES: ${TENANT_B_QUOTA_BYTES:-5368709120}
+      CLEANUP_INTERVAL_SECONDS: ${CLEANUP_INTERVAL_SECONDS:-60}
+      ABANDONED_TIMEOUT_SECONDS: ${ABANDONED_TIMEOUT_SECONDS:-3600}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      ENABLE_UI: ${ENABLE_UI:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - imdx_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+
+volumes:
+  pgdata:
+  imdx_data:
